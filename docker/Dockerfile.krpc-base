@@ -151,7 +151,7 @@ RUN set -e; \
             touch "$HOME/catkin_ws/src/platform_user/user_template/CATKIN_IGNORE"; \
         fi
 RUN source /opt/ros/melodic/setup.bash \
-    && catkin_make \
+    && catkin_make -j4 \
         -DWITH_PCA9685=OFF \
         -DCATKIN_BLACKLIST_PACKAGES="camera_and_microphone;led_display;audio_capture;gscam" \
     && echo "source ~/catkin_ws/devel/setup.bash" >> ~/.bashrc
@@ -210,7 +210,7 @@ RUN set -e; \
     touch "$HOME/ros_python3_ws/src/vision_opencv/opencv_tests/CATKIN_IGNORE"; \
     source /opt/ros/melodic/setup.bash; \
     source "$HOME/catkin_ws/devel/setup.bash"; \
-    catkin_make -DPYTHON_EXECUTABLE=/usr/bin/python3 -DOpenCV_DIR=/usr/local/share/OpenCV
+    catkin_make -j4 -DPYTHON_EXECUTABLE=/usr/bin/python3 -DOpenCV_DIR=/usr/local/share/OpenCV
 
 WORKDIR $HOME/catkin_ws
 

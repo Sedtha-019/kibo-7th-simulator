@@ -33,9 +33,11 @@ ACCEPT_RATIO = 0.5             # accept within this fraction of the Lv3 radius
 ACCEPT_ANGLE_RATIO = 0.5       # accept within this fraction of the Lv3 angles
 DEFAULT_LV3_RADIUS = 0.10      # [m] used when score_bands are missing
 DEFAULT_LV3_ANGLE = 10.0       # [deg] used when attitude bands are missing
-ACCEPT_MAX_SPEED = 0.02        # [m/s] "nearly still"
-ACCEPT_MAX_RATE = 0.03         # [rad/s] "nearly not turning"
-ACCEPT_STABLE_SAMPLES = 3      # consecutive 0.1 s samples that must pass
+# The judge only takes a snapshot of the pose at the report, so the robot does not have to
+# be fully still; it only must not move far within the ~0.1 s it takes the report to arrive.
+ACCEPT_MAX_SPEED = 0.05        # [m/s] 0.5 cm per 0.1 s
+ACCEPT_MAX_RATE = 0.35         # [rad/s] ~2 deg per 0.1 s (the error is shrinking while it turns in)
+ACCEPT_STABLE_SAMPLES = 2      # consecutive 0.1 s samples that must pass
 ARRIVED_RATIO = 0.8            # after "arrived", accept at once within this fraction of the Lv3 limits
 SETTLE_WAIT_SEC = 6.0          # otherwise wait this long for the pose to become safe
 MOVE_STALL_SEC = 20.0          # give up on a move that made no progress for this long
@@ -46,13 +48,16 @@ MOVE_RETRIES = 1               # re-send a failed move this many times
 # Skip checkpoints that would not fit and always finish at the goal in time.
 TIME_LIMIT_SEC = 300.0
 TIME_SAFETY_MARGIN_SEC = 20.0
-# Leg time model: overhead + MOTION_FACTOR * max(distance / speed, turn / turn_rate)
-# (the robot flies and turns at the same time, so the slower of the two counts).
-EST_LEG_OVERHEAD_SEC = 15.0    # initial guess per stop; learned during the run
-EST_SPEED = 0.10               # [m/s] initial guess; replaced by the measured top speed
-EST_TURN_RATE = 10.0           # [deg/s] initial guess; replaced by the measured top turn rate
-MOTION_FACTOR = 1.3            # speeding up / slowing down makes a leg slower than top speed
-EST_SAFETY_FACTOR = 1.1        # pad every time estimate by 10 %
+# Leg time model. Measured on the real simulator: /ctl/command FIRST flies to the position
+# (attitude unchanged), THEN turns in place. So a leg takes fly time + turn time:
+#   fly  = FLY_BASE  + FLY_SEC_PER_M  * distance
+#   turn = TURN_BASE + TURN_SEC_PER_DEG * rotation
+# Both lines are re-fitted from the real phases of every leg during the run.
+FLY_BASE_SEC = 8.0             # initial guess (real run: 1.5 m took ~23 s)
+FLY_SEC_PER_M = 10.0
+TURN_BASE_SEC = 2.0            # initial guess (real run: 130 deg took ~10 s)
+TURN_SEC_PER_DEG = 0.06
+EST_SAFETY_FACTOR = 1.15       # pad every time estimate by 15 %
 
 
 class UserTemplate:
@@ -86,14 +91,11 @@ class UserTemplate:
         self.__action_active = False
         self.__goal_checkpoint_id = None
         self.__use_sim_time = bool(rospy.get_param('/use_sim_time', False))
-        self.__leg_overhead = EST_LEG_OVERHEAD_SEC
-        self.__speed = EST_SPEED
-        self.__turn_rate = EST_TURN_RATE
-        self.__speed_measured = False
-        self.__rate_measured = False
-        self.__recent_speeds = []
-        self.__recent_rates = []
-        self.__leg_history = []
+        self.__fly_model = [FLY_BASE_SEC, FLY_SEC_PER_M]
+        self.__turn_model = [TURN_BASE_SEC, 0.0 if KEEP_CURRENT_ORIENTATION else TURN_SEC_PER_DEG]
+        self.__fly_samples = []
+        self.__turn_samples = []
+        self.__position_reached_at = None
         self.__correction_useless = False
         rospy.set_param('/ib2_user/ready', True) # DO NOT REMOVE THIS LINE
 
@@ -379,40 +381,50 @@ class UserTemplate:
             return 0.0
         return self.__rotation_deg(qa, qb)
 
-    def __motion_sec(self, distance, rotation):
-        """Time spent actually moving: flying and turning overlap, the slower one counts."""
-        return MOTION_FACTOR * max(distance / self.__speed, rotation / self.__turn_rate)
+    def __fly_sec(self, distance):
+        return self.__fly_model[0] + self.__fly_model[1] * distance
+
+    def __turn_sec(self, rotation):
+        if rotation <= 0.0:
+            return 0.0
+        return self.__turn_model[0] + self.__turn_model[1] * rotation
 
     def __estimate_leg_sec(self, a, b, qa=None, qb=None):
-        """Estimated seconds for one leg including the stop, padded."""
-        motion = self.__motion_sec(self.__distance(a, b), self.__leg_rotation_deg(qa, qb))
-        return (self.__leg_overhead + motion) * EST_SAFETY_FACTOR
+        """Estimated seconds for one leg: fly, then turn in place (padded)."""
+        seconds = self.__fly_sec(self.__distance(a, b)) + self.__turn_sec(self.__leg_rotation_deg(qa, qb))
+        return seconds * EST_SAFETY_FACTOR
 
-    def __track_motion(self):
-        """Record the top sustained speed and turn rate (min of the last 3 samples filters noise)."""
-        speed = self.__get_current_speed()
-        rate = self.__get_current_turn_rate()
-        if speed is not None:
-            self.__recent_speeds = (self.__recent_speeds + [speed])[-3:]
-            sustained = min(self.__recent_speeds)
-            if len(self.__recent_speeds) == 3 and sustained > 0.02:
-                if not self.__speed_measured or sustained > self.__speed:
-                    self.__speed = sustained
-                    self.__speed_measured = True
-        if rate is not None and not KEEP_CURRENT_ORIENTATION:
-            self.__recent_rates = (self.__recent_rates + [math.degrees(rate)])[-3:]
-            sustained = min(self.__recent_rates)
-            if len(self.__recent_rates) == 3 and sustained > 1.0:
-                if not self.__rate_measured or sustained > self.__turn_rate:
-                    self.__turn_rate = sustained
-                    self.__rate_measured = True
+    @staticmethod
+    def __fit_line(samples, model, min_spread, slope_range, base_range):
+        """Least-squares line y = base + slope * x; keeps the old model if the x values are too close."""
+        if len(samples) < 2:
+            if samples:  # one sample: keep the slope, move the base so the line passes through it
+                x, y = samples[0]
+                model[0] = min(base_range[1], max(base_range[0], y - model[1] * x))
+            return model
+        xs = [x for x, _ in samples]
+        if max(xs) - min(xs) < min_spread:
+            mean_x = sum(xs) / len(xs)
+            mean_y = sum(y for _, y in samples) / len(samples)
+            model[0] = min(base_range[1], max(base_range[0], mean_y - model[1] * mean_x))
+            return model
+        n = float(len(samples))
+        mean_x = sum(xs) / n
+        mean_y = sum(y for _, y in samples) / n
+        var = sum((x - mean_x) ** 2 for x in xs)
+        cov = sum((x - mean_x) * (y - mean_y) for x, y in samples)
+        slope = min(slope_range[1], max(slope_range[0], cov / var))
+        base = min(base_range[1], max(base_range[0], mean_y - slope * mean_x))
+        return [base, slope]
 
-    def __learn_leg_time(self, distance, rotation, seconds):
-        """Learn the per-stop overhead from a real leg (speed and turn rate are measured directly)."""
-        self.__leg_history.append((distance, rotation, seconds))
-        overheads = [max(3.0, t - self.__motion_sec(d, r)) for d, r, t in self.__leg_history]
-        # Conservative: the average, but never below the latest leg's overhead.
-        self.__leg_overhead = min(60.0, max(sum(overheads) / len(overheads), overheads[-1]))
+    def __learn_leg_time(self, distance, rotation, fly_seconds, turn_seconds):
+        """Re-fit the fly and turn lines from the measured phases of a real leg."""
+        if fly_seconds is not None:
+            self.__fly_samples.append((distance, fly_seconds))
+            self.__fly_model = self.__fit_line(self.__fly_samples, self.__fly_model, 0.3, (3.0, 40.0), (0.0, 40.0))
+        if turn_seconds is not None and rotation > 5.0 and not KEEP_CURRENT_ORIENTATION:
+            self.__turn_samples.append((rotation, turn_seconds))
+            self.__turn_model = self.__fit_line(self.__turn_samples, self.__turn_model, 20.0, (0.01, 0.5), (0.0, 20.0))
 
     @staticmethod
     def __distance(a, b):
@@ -445,7 +457,7 @@ class UserTemplate:
         end_q = goal[0]['quaternion'] if goal else None
 
         def leg(pa, qa, pb, qb):
-            return self.__motion_sec(dist(pa, pb), self.__leg_rotation_deg(qa, qb))
+            return self.__fly_sec(dist(pa, pb)) + self.__turn_sec(self.__leg_rotation_deg(qa, qb))
 
         cost_matrix = [[leg(pos[j], quat[j], pos[k], quat[k]) for k in range(n)] for j in range(n)]
         start_cost = [leg(start_pos, start_q, pos[j], quat[j]) for j in range(n)]
@@ -554,11 +566,12 @@ class UserTemplate:
                         return self.__wait_until_safe(checkpoint_target)
                     return 'failed'
 
-                self.__track_motion()
                 current = self.__get_current_position()
                 now = self.__now()
                 if current is not None:
                     distance = self.__distance(current, position)
+                    if self.__position_reached_at is None and distance <= accept_radius:
+                        self.__position_reached_at = now  # end of the fly phase, start of the turn
                     if distance < best_distance - 0.01:
                         best_distance = distance
                         last_progress = now
@@ -748,18 +761,25 @@ class UserTemplate:
                 leg_start = self.__now()
                 leg_distance = self.__distance(current_pos, checkpoint_target['position'])
                 leg_rotation = self.__leg_rotation_deg(current_q, checkpoint_target['quaternion'])
+                self.__position_reached_at = None
                 if self.__visit_checkpoint(checkpoint_target):
                     passed += 1
 
-                # Learn the real leg times to sharpen the time guard.
-                leg_sec = self.__now() - leg_start
-                self.__learn_leg_time(leg_distance, leg_rotation, leg_sec)
+                # Learn the real fly and turn phases to sharpen the planner and the time guard.
+                leg_end = self.__now()
+                reached = self.__position_reached_at
+                fly_sec = (reached - leg_start) if reached is not None else None
+                turn_sec = (leg_end - reached) if reached is not None else None
+                self.__learn_leg_time(leg_distance, leg_rotation, fly_sec, turn_sec)
                 current_pos = self.__get_current_position() or checkpoint_target['position']
                 current_q = self.__get_current_orientation() or checkpoint_target['quaternion']
-                rospy.loginfo('leg to checkpoint_id=%d: %.1f s for %.2f m and %.0f deg '
-                              '(model: stop %.1f s, speed %.3f m/s, turn %.1f deg/s, elapsed %.1f s)',
-                              checkpoint_id, leg_sec, leg_distance, leg_rotation, self.__leg_overhead,
-                              self.__speed, self.__turn_rate, self.__now() - mission_start)
+                rospy.loginfo('leg to checkpoint_id=%d: %.1f s (fly %s for %.2f m, turn %s for %.0f deg) '
+                              'model: fly %.1f s + %.1f s/m, turn %.1f s + %.3f s/deg, elapsed %.1f s',
+                              checkpoint_id, leg_end - leg_start,
+                              '%.1f s' % fly_sec if fly_sec is not None else '-', leg_distance,
+                              '%.1f s' % turn_sec if turn_sec is not None else '-', leg_rotation,
+                              self.__fly_model[0], self.__fly_model[1],
+                              self.__turn_model[0], self.__turn_model[1], leg_end - mission_start)
 
             rospy.loginfo('checkpoints accepted: %d/%d, mission elapsed %.1f s',
                           passed, len(targets), self.__now() - mission_start)

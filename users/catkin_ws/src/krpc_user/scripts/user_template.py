@@ -18,19 +18,26 @@ from ib2_msgs.msg import Navigation
 # from sensor_msgs.msg import Image
 
 # ---------------------------------------------------------------------------
-# Strategy settings (beginner course: only the checkpoint POSITION is scored)
+# Strategy settings (regular course: position, camera centering and roll are
+# all scored; the checkpoint level is the lowest of the three)
 # ---------------------------------------------------------------------------
-# Keep the robot's current orientation instead of turning to the checkpoint
-# attitude. Beginner judging ignores attitude, so turning only wastes time.
-KEEP_CURRENT_ORIENTATION = True
+# Regular judging scores the attitude, so the robot must turn to the
+# checkpoint attitude. (True only for the beginner course.)
+KEEP_CURRENT_ORIENTATION = False
 
-# Fast stop: report the checkpoint as soon as the robot is close enough and
-# nearly still, instead of waiting for the controller's final "arrived".
+# Fast stop: report the checkpoint as soon as position, centering and roll are
+# all safely inside Lv3 and the robot is nearly still, instead of waiting for
+# the controller's final "arrived".
 FAST_ACCEPT = True
 ACCEPT_RATIO = 0.5             # accept within this fraction of the Lv3 radius
+ACCEPT_ANGLE_RATIO = 0.5       # accept within this fraction of the Lv3 angles
 DEFAULT_LV3_RADIUS = 0.10      # [m] used when score_bands are missing
+DEFAULT_LV3_ANGLE = 10.0       # [deg] used when attitude bands are missing
 ACCEPT_MAX_SPEED = 0.02        # [m/s] "nearly still"
+ACCEPT_MAX_RATE = 0.03         # [rad/s] "nearly not turning"
 ACCEPT_STABLE_SAMPLES = 3      # consecutive 0.1 s samples that must pass
+ARRIVED_RATIO = 0.8            # after "arrived", accept at once within this fraction of the Lv3 limits
+SETTLE_WAIT_SEC = 6.0          # otherwise wait this long for the pose to become safe
 MOVE_STALL_SEC = 20.0          # give up on a move that made no progress for this long
 MOVE_TIMEOUT_SEC = 280.0       # hard cap for a single move
 MOVE_RETRIES = 1               # re-send a failed move this many times
@@ -39,8 +46,12 @@ MOVE_RETRIES = 1               # re-send a failed move this many times
 # Skip checkpoints that would not fit and always finish at the goal in time.
 TIME_LIMIT_SEC = 300.0
 TIME_SAFETY_MARGIN_SEC = 20.0
+# Leg time model: overhead + MOTION_FACTOR * max(distance / speed, turn / turn_rate)
+# (the robot flies and turns at the same time, so the slower of the two counts).
 EST_LEG_OVERHEAD_SEC = 15.0    # initial guess per stop; learned during the run
-EST_SEC_PER_METER = 10.0       # initial guess; learned during the run
+EST_SPEED = 0.10               # [m/s] initial guess; replaced by the measured top speed
+EST_TURN_RATE = 10.0           # [deg/s] initial guess; replaced by the measured top turn rate
+MOTION_FACTOR = 1.3            # speeding up / slowing down makes a leg slower than top speed
 EST_SAFETY_FACTOR = 1.1        # pad every time estimate by 10 %
 
 
@@ -76,9 +87,14 @@ class UserTemplate:
         self.__goal_checkpoint_id = None
         self.__use_sim_time = bool(rospy.get_param('/use_sim_time', False))
         self.__leg_overhead = EST_LEG_OVERHEAD_SEC
-        self.__sec_per_meter = EST_SEC_PER_METER
-        self.__time_scale = 1.0
+        self.__speed = EST_SPEED
+        self.__turn_rate = EST_TURN_RATE
+        self.__speed_measured = False
+        self.__rate_measured = False
+        self.__recent_speeds = []
+        self.__recent_rates = []
         self.__leg_history = []
+        self.__correction_useless = False
         rospy.set_param('/ib2_user/ready', True) # DO NOT REMOVE THIS LINE
 
     def __notify_mission_start(self):
@@ -147,11 +163,22 @@ class UserTemplate:
                     continue
 
                 quaternion = default_target['quaternion']
+                centering_lv3 = None
+                roll_lv3 = None
                 attitude = checkpoint.get('attitude')
                 if isinstance(attitude, dict):
                     attitude_quaternion = attitude.get('quaternion')
                     if isinstance(attitude_quaternion, list) and len(attitude_quaternion) >= 4:
                         quaternion = attitude_quaternion
+                        centering_lv3 = self.__lv3_angle(attitude.get('centering_bands'))
+                        roll_lv3 = self.__lv3_angle(attitude.get('roll_bands'))
+
+                marker_position = None
+                marker_pose = checkpoint.get('marker_pose')
+                if isinstance(marker_pose, dict):
+                    mp = marker_pose.get('position')
+                    if isinstance(mp, list) and len(mp) >= 3:
+                        marker_position = [float(mp[0]), float(mp[1]), float(mp[2])]
 
                 radii = []
                 for band in checkpoint.get('score_bands') or []:
@@ -166,8 +193,13 @@ class UserTemplate:
                     'checkpoint_id': self.__get_checkpoint_id(checkpoint),
                     'position': [float(position[0]), float(position[1]), float(position[2])],
                     'quaternion': [float(quaternion[0]), float(quaternion[1]), float(quaternion[2]), float(quaternion[3])],
+                    'lv3_radius': lv3_radius,
                     'accept_radius': lv3_radius * ACCEPT_RATIO,
                     'max_radius': max_radius,
+                    'marker_position': marker_position,
+                    # Lv3 angle limits; None means the judge does not check that condition.
+                    'centering_lv3': centering_lv3 if marker_position is not None else None,
+                    'roll_lv3': roll_lv3 if marker_position is not None else None,
                 })
             if targets:
                 return targets
@@ -175,6 +207,129 @@ class UserTemplate:
             rospy.logwarn('Failed to parse checkpoints payload: %s', e)
 
         return [default_target]
+
+    @staticmethod
+    def __lv3_angle(bands):
+        """Smallest angle threshold in a band list (the Lv3 limit), or None if there are no bands."""
+        angles = []
+        for band in bands or []:
+            if not isinstance(band, dict):
+                continue
+            value = band.get('angle', band.get('margin', band.get('threshold')))
+            try:
+                angles.append(float(value))
+            except Exception:
+                pass
+        return min(angles) if angles else None
+
+    # ---- attitude math: the same formulas the judge uses -------------------------------
+    @staticmethod
+    def __normalize_q(q):
+        n = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+        if n <= 0.0:
+            return [0.0, 0.0, 0.0, 1.0]
+        return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]
+
+    @staticmethod
+    def __normalize_v(v):
+        n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if n <= 1e-9:
+            return [0.0, 0.0, 0.0]
+        return [v[0] / n, v[1] / n, v[2] / n]
+
+    def __rotate(self, v, q):
+        """Rotate vector v by quaternion q (v' = q v q*)."""
+        qx, qy, qz, qw = self.__normalize_q(q)
+        vx, vy, vz = v
+        t0 = qw * vx + qy * vz - qz * vy
+        t1 = qw * vy - qx * vz + qz * vx
+        t2 = qw * vz + qx * vy - qy * vx
+        t3 = -qx * vx - qy * vy - qz * vz
+        return [t0 * qw - t3 * qx - t1 * qz + t2 * qy,
+                t1 * qw - t3 * qy + t0 * qz - t2 * qx,
+                t2 * qw - t3 * qz - t0 * qy + t1 * qx]
+
+    @staticmethod
+    def __angle_between_deg(a, b):
+        dot = max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))
+        return math.degrees(math.acos(dot))
+
+    def __twist_deg(self, q, axis):
+        qx, qy, qz, qw = self.__normalize_q(q)
+        if qw < 0.0:
+            qx, qy, qz, qw = -qx, -qy, -qz, -qw
+        return math.degrees(2.0 * math.atan2(qx * axis[0] + qy * axis[1] + qz * axis[2], qw))
+
+    @staticmethod
+    def __q_multiply(a, b):
+        ax, ay, az, aw = a
+        bx, by, bz, bw = b
+        return [aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz]
+
+    def __compensated_command(self, target_q, commanded_q, actual_q):
+        """Command that cancels a repeatable controller error.
+
+        If commanding c ends at a = c * e (e = error in the body frame), then
+        e = c^-1 * a and commanding t * e^-1 lands on the target t.
+        """
+        c = self.__normalize_q(commanded_q)
+        a = self.__normalize_q(actual_q)
+        t = self.__normalize_q(target_q)
+        c_inv = [-c[0], -c[1], -c[2], c[3]]
+        error = self.__q_multiply(c_inv, a)
+        error_inv = [-error[0], -error[1], -error[2], error[3]]
+        return self.__normalize_q(self.__q_multiply(t, error_inv))
+
+    def __rotation_deg(self, qa, qb):
+        """Angle of the rotation between two orientations, in degrees."""
+        a, b = self.__normalize_q(qa), self.__normalize_q(qb)
+        dot = abs(max(-1.0, min(1.0, a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])))
+        return math.degrees(2.0 * math.acos(dot))
+
+    def __pose_errors(self, target, position, orientation):
+        """(distance [m], centering [deg] or None, roll [deg] or None) as the judge computes them."""
+        distance = self.__distance(position, target['position'])
+        marker = target.get('marker_position')
+        if marker is None or orientation is None:
+            return distance, None, None
+        view_axis = self.__normalize_v([marker[i] - position[i] for i in range(3)])
+        camera_forward = self.__normalize_v(self.__rotate([1.0, 0.0, 0.0], orientation))
+        centering = self.__angle_between_deg(camera_forward, view_axis)
+        roll_actual = self.__twist_deg(orientation, view_axis)
+        roll_target = self.__twist_deg(target['quaternion'], view_axis)
+        roll = abs((roll_actual - roll_target + 180.0) % 360.0 - 180.0)
+        return distance, centering, roll
+
+    def __pose_within(self, target, errors, radius_ratio, angle_ratio):
+        """True if every judged condition is inside its Lv3 limit scaled by the given ratios."""
+        distance, centering, roll = errors
+        if distance > target.get('lv3_radius', DEFAULT_LV3_RADIUS) * radius_ratio:
+            return False
+        if KEEP_CURRENT_ORIENTATION:
+            return True
+        centering_lv3 = target.get('centering_lv3')
+        roll_lv3 = target.get('roll_lv3')
+        if centering_lv3 is not None and (centering is None or centering > centering_lv3 * angle_ratio):
+            return False
+        if roll_lv3 is not None and (roll is None or roll > roll_lv3 * angle_ratio):
+            return False
+        return True
+
+    def __current_errors(self, target):
+        position = self.__get_current_position()
+        if position is None:
+            return None
+        return self.__pose_errors(target, position, self.__get_current_orientation())
+
+    def __get_current_turn_rate(self):
+        nav = self.__nav
+        if nav is None:
+            return None
+        w = nav.twist.angular
+        return math.sqrt(w.x * w.x + w.y * w.y + w.z * w.z)
 
     def __callback_nav(self, data):
         self.__nav = data
@@ -219,39 +374,56 @@ class UserTemplate:
             return nav.pose.header.stamp.to_sec()
         return rospy.get_time()
 
-    def __estimate_leg_sec(self, a, b):
-        base = self.__leg_overhead + self.__sec_per_meter * self.__distance(a, b)
-        return base * self.__time_scale * EST_SAFETY_FACTOR
+    def __leg_rotation_deg(self, qa, qb):
+        if KEEP_CURRENT_ORIENTATION or qa is None or qb is None:
+            return 0.0
+        return self.__rotation_deg(qa, qb)
 
-    def __learn_leg_time(self, distance, seconds):
-        """Update the leg-time model (time = overhead + sec_per_meter * distance) from a real leg."""
-        self.__leg_history.append((distance, seconds))
-        ds = [d for d, _ in self.__leg_history]
-        if len(self.__leg_history) >= 2 and max(ds) - min(ds) > 0.3:
-            # Least-squares line through all legs so far.
-            n = float(len(self.__leg_history))
-            mean_d = sum(ds) / n
-            mean_t = sum(t for _, t in self.__leg_history) / n
-            var = sum((d - mean_d) ** 2 for d in ds)
-            cov = sum((d - mean_d) * (t - mean_t) for d, t in self.__leg_history)
-            slope = min(60.0, max(3.0, cov / var))
-            self.__sec_per_meter = slope
-            self.__leg_overhead = min(60.0, max(3.0, mean_t - slope * mean_d))
-            self.__time_scale = 1.0
-        else:
-            # Not enough spread yet: scale the default model; react fast when slower than expected.
-            observed = seconds / max(1.0, EST_LEG_OVERHEAD_SEC + EST_SEC_PER_METER * distance)
-            blended = 0.5 * self.__time_scale + 0.5 * observed
-            self.__time_scale = max(0.5, max(observed, blended) if observed > self.__time_scale else blended)
+    def __motion_sec(self, distance, rotation):
+        """Time spent actually moving: flying and turning overlap, the slower one counts."""
+        return MOTION_FACTOR * max(distance / self.__speed, rotation / self.__turn_rate)
+
+    def __estimate_leg_sec(self, a, b, qa=None, qb=None):
+        """Estimated seconds for one leg including the stop, padded."""
+        motion = self.__motion_sec(self.__distance(a, b), self.__leg_rotation_deg(qa, qb))
+        return (self.__leg_overhead + motion) * EST_SAFETY_FACTOR
+
+    def __track_motion(self):
+        """Record the top sustained speed and turn rate (min of the last 3 samples filters noise)."""
+        speed = self.__get_current_speed()
+        rate = self.__get_current_turn_rate()
+        if speed is not None:
+            self.__recent_speeds = (self.__recent_speeds + [speed])[-3:]
+            sustained = min(self.__recent_speeds)
+            if len(self.__recent_speeds) == 3 and sustained > 0.02:
+                if not self.__speed_measured or sustained > self.__speed:
+                    self.__speed = sustained
+                    self.__speed_measured = True
+        if rate is not None and not KEEP_CURRENT_ORIENTATION:
+            self.__recent_rates = (self.__recent_rates + [math.degrees(rate)])[-3:]
+            sustained = min(self.__recent_rates)
+            if len(self.__recent_rates) == 3 and sustained > 1.0:
+                if not self.__rate_measured or sustained > self.__turn_rate:
+                    self.__turn_rate = sustained
+                    self.__rate_measured = True
+
+    def __learn_leg_time(self, distance, rotation, seconds):
+        """Learn the per-stop overhead from a real leg (speed and turn rate are measured directly)."""
+        self.__leg_history.append((distance, rotation, seconds))
+        overheads = [max(3.0, t - self.__motion_sec(d, r)) for d, r, t in self.__leg_history]
+        # Conservative: the average, but never below the latest leg's overhead.
+        self.__leg_overhead = min(60.0, max(sum(overheads) / len(overheads), overheads[-1]))
 
     @staticmethod
     def __distance(a, b):
         return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
 
-    def __plan_route(self, targets, start_pos, goal_id):
-        """Shortest order visiting every checkpoint once, ending at the goal.
+    def __plan_route(self, targets, start_pos, goal_id, start_q=None):
+        """Fastest order visiting every checkpoint once, ending at the goal.
 
         Exact Held-Karp dynamic programming (travelling salesman, path version).
+        Edge cost = estimated seconds of flight: sec_per_meter * distance + sec_per_deg * rotation.
+        (The fixed per-stop cost is the same for every order, so it is left out.)
         At most 11 non-goal checkpoints -> 2^11 * 11^2 steps, well under a second.
         Falls back to the given order if anything is missing.
         """
@@ -268,14 +440,23 @@ class UserTemplate:
 
         dist = self.__distance
         pos = [t['position'] for t in others]
+        quat = [t['quaternion'] for t in others]
         end = goal[0]['position'] if goal else None
+        end_q = goal[0]['quaternion'] if goal else None
+
+        def leg(pa, qa, pb, qb):
+            return self.__motion_sec(dist(pa, pb), self.__leg_rotation_deg(qa, qb))
+
+        cost_matrix = [[leg(pos[j], quat[j], pos[k], quat[k]) for k in range(n)] for j in range(n)]
+        start_cost = [leg(start_pos, start_q, pos[j], quat[j]) for j in range(n)]
+        end_cost = [leg(pos[j], quat[j], end, end_q) if end is not None else 0.0 for j in range(n)]
 
         INF = float('inf')
         full = (1 << n) - 1
         dp = [[INF] * n for _ in range(1 << n)]
         parent = [[-1] * n for _ in range(1 << n)]
         for j in range(n):
-            dp[1 << j][j] = dist(start_pos, pos[j])
+            dp[1 << j][j] = start_cost[j]
 
         for mask in range(1, 1 << n):
             row = dp[mask]
@@ -283,17 +464,18 @@ class UserTemplate:
                 cost = row[j]
                 if cost == INF or not (mask >> j) & 1:
                     continue
+                costs_j = cost_matrix[j]
                 for k in range(n):
                     if (mask >> k) & 1:
                         continue
                     nmask = mask | (1 << k)
-                    value = cost + dist(pos[j], pos[k])
+                    value = cost + costs_j[k]
                     if value < dp[nmask][k]:
                         dp[nmask][k] = value
                         parent[nmask][k] = j
 
         def total(j):
-            return dp[full][j] + (dist(pos[j], end) if end is not None else 0.0)
+            return dp[full][j] + end_cost[j]
 
         last = min(range(n), key=total)
         order = []
@@ -305,22 +487,35 @@ class UserTemplate:
             j = prev
         order.reverse()
 
-        id_order_len = dist(start_pos, pos[0]) + sum(dist(pos[i], pos[i + 1]) for i in range(n - 1))
-        if end is not None:
-            id_order_len += dist(pos[-1], end)
-        rospy.loginfo('route planned: %s | %.2f m (ID order would be %.2f m)',
+        def route_stats(route):
+            p, q = start_pos, start_q
+            meters, degrees = 0.0, 0.0
+            for t in route:
+                meters += dist(p, t['position'])
+                degrees += self.__leg_rotation_deg(q, t['quaternion'])
+                p, q = t['position'], t['quaternion']
+            return meters, degrees
+
+        planned_m, planned_deg = route_stats(order + goal)
+        id_m, id_deg = route_stats(others + goal)
+        rospy.loginfo('route planned: %s | %.2f m, %.0f deg of turning, ~%.0f s flight '
+                      '(ID order: %.2f m, %.0f deg, ~%.0f s)',
                       ' -> '.join(str(t['checkpoint_id']) for t in order + goal),
-                      total(last), id_order_len)
+                      planned_m, planned_deg, total(last),
+                      id_m, id_deg, start_cost[0] + sum(cost_matrix[i][i + 1] for i in range(n - 1)) + end_cost[-1])
         return order + goal
 
     def __move_to_checkpoint(self, checkpoint_target):
         """Move toward a checkpoint.
 
-        Returns 'arrived' (controller success), 'close' (fast accept: within the
-        accept radius and nearly still) or 'failed'.
+        Returns:
+          'close'   fast accept: every judged condition safely inside Lv3 and nearly still
+          'arrived' controller success and the pose is safely inside Lv3
+          'rough'   controller success but the pose is still outside the safe limits
+          'failed'  the move did not complete
         """
         position = checkpoint_target['position']
-        quaternion = checkpoint_target['quaternion']
+        quaternion = checkpoint_target.get('command_quaternion') or checkpoint_target['quaternion']
         if KEEP_CURRENT_ORIENTATION:
             current_q = self.__get_current_orientation()
             if current_q is not None:
@@ -356,9 +551,10 @@ class UserTemplate:
                     result = self.__command.get_result()
                     rospy.loginfo('move command result: %s', result)
                     if result is not None and result.type == CtlCommandResult.TERMINATE_SUCCESS:
-                        return 'arrived'
+                        return self.__wait_until_safe(checkpoint_target)
                     return 'failed'
 
+                self.__track_motion()
                 current = self.__get_current_position()
                 now = self.__now()
                 if current is not None:
@@ -370,17 +566,12 @@ class UserTemplate:
                         last_progress = now  # settling at the target counts as progress
 
                 if FAST_ACCEPT:
-                    speed = self.__get_current_speed()
-                    if current is not None and speed is not None \
-                            and self.__distance(current, position) <= accept_radius \
-                            and speed <= ACCEPT_MAX_SPEED:
+                    if self.__is_safe_and_still(checkpoint_target):
                         stable += 1
                     else:
                         stable = 0
                     if stable >= ACCEPT_STABLE_SAMPLES:
-                        rospy.loginfo('fast accept checkpoint_id=%d: distance=%.3f m speed=%.3f m/s',
-                                      checkpoint_target['checkpoint_id'],
-                                      self.__distance(current, position), speed)
+                        self.__log_pose('fast accept', checkpoint_target)
                         return 'close'
 
                 if now - last_progress > MOVE_STALL_SEC or now - started > MOVE_TIMEOUT_SEC:
@@ -393,6 +584,64 @@ class UserTemplate:
             return 'failed'
         finally:
             self.__action_active = False
+
+    def __is_safe_and_still(self, target, ratio=None):
+        errors = self.__current_errors(target)
+        radius_ratio = ACCEPT_RATIO if ratio is None else ratio
+        angle_ratio = ACCEPT_ANGLE_RATIO if ratio is None else ratio
+        if errors is None or not self.__pose_within(target, errors, radius_ratio, angle_ratio):
+            return False
+        speed = self.__get_current_speed()
+        if speed is None or speed > ACCEPT_MAX_SPEED:
+            return False
+        if not KEEP_CURRENT_ORIENTATION:
+            rate = self.__get_current_turn_rate()
+            if rate is None or rate > ACCEPT_MAX_RATE:
+                return False
+        return True
+
+    @staticmethod
+    def __error_score(target, errors):
+        """How far outside Lv3 a pose is (largest error relative to its Lv3 limit)."""
+        if errors is None:
+            return float('inf')
+        distance, centering, roll = errors
+        ratios = [distance / target.get('lv3_radius', DEFAULT_LV3_RADIUS)]
+        if centering is not None and target.get('centering_lv3'):
+            ratios.append(centering / target['centering_lv3'])
+        if roll is not None and target.get('roll_lv3'):
+            ratios.append(roll / target['roll_lv3'])
+        return max(ratios)
+
+    def __log_pose(self, label, target):
+        errors = self.__current_errors(target)
+        if errors is None:
+            rospy.loginfo('%s checkpoint_id=%d: pose unavailable', label, target['checkpoint_id'])
+            return
+        distance, centering, roll = errors
+        rospy.loginfo('%s checkpoint_id=%d: distance=%.3f m centering=%s roll=%s speed=%.3f m/s',
+                      label, target['checkpoint_id'], distance,
+                      '%.1f deg' % centering if centering is not None else '-',
+                      '%.1f deg' % roll if roll is not None else '-',
+                      self.__get_current_speed() or 0.0)
+
+    def __wait_until_safe(self, target):
+        """After the controller reports success, wait briefly for the pose to settle inside the safe limits."""
+        deadline = self.__now() + SETTLE_WAIT_SEC
+        stable = 0
+        while not rospy.is_shutdown():
+            if self.__is_safe_and_still(target, ARRIVED_RATIO):
+                stable += 1
+                if stable >= ACCEPT_STABLE_SAMPLES:
+                    self.__log_pose('arrived', target)
+                    return 'arrived'
+            else:
+                stable = 0
+            if self.__now() > deadline:
+                break
+            rospy.sleep(0.1)
+        self.__log_pose('arrived but not safe', target)
+        return 'rough'
 
     def __cancel_move(self):
         """Cancel the active move and give the controller a moment to settle the goal."""
@@ -409,8 +658,32 @@ class UserTemplate:
         max_radius = checkpoint_target.get('max_radius', DEFAULT_LV3_RADIUS)
 
         status = 'failed'
+        target = dict(checkpoint_target)
+        previous_score = None
         for attempt in range(MOVE_RETRIES + 1):
-            status = self.__move_to_checkpoint(checkpoint_target)
+            status = self.__move_to_checkpoint(target)
+            if status == 'rough':
+                # Arrived but outside our safe margin. Inside the real Lv3 limits is still fine;
+                # otherwise re-send once with an orientation that cancels the measured error, and
+                # on the last attempt report anyway (a lower level still scores more than skipping).
+                errors = self.__current_errors(checkpoint_target)
+                if errors is not None and self.__pose_within(checkpoint_target, errors, 1.0, 1.0):
+                    break
+                score = self.__error_score(checkpoint_target, errors)
+                if previous_score is not None and score >= previous_score * 0.8:
+                    self.__correction_useless = True
+                    rospy.logwarn('correction did not help; no more corrections this run')
+                previous_score = score
+                actual_q = self.__get_current_orientation()
+                if attempt < MOVE_RETRIES and not self.__correction_useless and actual_q is not None:
+                    commanded_q = target.get('command_quaternion') or checkpoint_target['quaternion']
+                    target['command_quaternion'] = self.__compensated_command(
+                        checkpoint_target['quaternion'], commanded_q, actual_q)
+                    rospy.logwarn('checkpoint_id=%d outside Lv3 after arriving, re-sending corrected move',
+                                  checkpoint_id)
+                    continue
+                rospy.logwarn('checkpoint_id=%d outside Lv3, reporting anyway', checkpoint_id)
+                break
             if status != 'failed' or rospy.is_shutdown():
                 break
             current = self.__get_current_position()
@@ -425,6 +698,7 @@ class UserTemplate:
             return False
 
         # Each checkpoint can only be reported once, so report while the controller still holds the pose.
+        self.__log_pose('report', checkpoint_target)
         accepted = self.__notify_checkpoint_passed(checkpoint_id)
         if status == 'close':
             self.__cancel_move()
@@ -442,14 +716,16 @@ class UserTemplate:
             # ***********************************************
             targets = self.__resolve_checkpoint_targets()
             start_pos = self.__get_current_position()
+            start_q = self.__get_current_orientation()
             try:
-                targets = self.__plan_route(targets, start_pos, self.__goal_checkpoint_id)
+                targets = self.__plan_route(targets, start_pos, self.__goal_checkpoint_id, start_q)
             except Exception as e:
                 rospy.logwarn('Route planning failed, using ID order: %s', e)
 
             goal = targets[-1] if targets and targets[-1]['checkpoint_id'] == self.__goal_checkpoint_id else None
             budget = TIME_LIMIT_SEC - TIME_SAFETY_MARGIN_SEC
             current_pos = start_pos or (targets[0]['position'] if targets else [0.0, 0.0, 0.0])
+            current_q = start_q
             passed = 0
 
             for checkpoint_target in targets:
@@ -460,8 +736,10 @@ class UserTemplate:
 
                 # Time guard: only take a checkpoint if we can still reach the goal in time afterwards.
                 if goal is not None and checkpoint_target is not goal:
-                    needed = self.__estimate_leg_sec(current_pos, checkpoint_target['position']) \
-                        + self.__estimate_leg_sec(checkpoint_target['position'], goal['position'])
+                    needed = self.__estimate_leg_sec(current_pos, checkpoint_target['position'],
+                                                     current_q, checkpoint_target['quaternion']) \
+                        + self.__estimate_leg_sec(checkpoint_target['position'], goal['position'],
+                                                  checkpoint_target['quaternion'], goal['quaternion'])
                     if elapsed + needed > budget:
                         rospy.logwarn('time guard: skip checkpoint_id=%d (elapsed %.1f s + needed %.1f s > %.1f s)',
                                       checkpoint_id, elapsed, needed, budget)
@@ -469,17 +747,19 @@ class UserTemplate:
 
                 leg_start = self.__now()
                 leg_distance = self.__distance(current_pos, checkpoint_target['position'])
+                leg_rotation = self.__leg_rotation_deg(current_q, checkpoint_target['quaternion'])
                 if self.__visit_checkpoint(checkpoint_target):
                     passed += 1
 
                 # Learn the real leg times to sharpen the time guard.
                 leg_sec = self.__now() - leg_start
-                self.__learn_leg_time(leg_distance, leg_sec)
+                self.__learn_leg_time(leg_distance, leg_rotation, leg_sec)
                 current_pos = self.__get_current_position() or checkpoint_target['position']
-                rospy.loginfo('leg to checkpoint_id=%d: %.1f s for %.2f m '
-                              '(model %.1f s + %.1f s/m x%.2f, elapsed %.1f s)',
-                              checkpoint_id, leg_sec, leg_distance, self.__leg_overhead,
-                              self.__sec_per_meter, self.__time_scale, self.__now() - mission_start)
+                current_q = self.__get_current_orientation() or checkpoint_target['quaternion']
+                rospy.loginfo('leg to checkpoint_id=%d: %.1f s for %.2f m and %.0f deg '
+                              '(model: stop %.1f s, speed %.3f m/s, turn %.1f deg/s, elapsed %.1f s)',
+                              checkpoint_id, leg_sec, leg_distance, leg_rotation, self.__leg_overhead,
+                              self.__speed, self.__turn_rate, self.__now() - mission_start)
 
             rospy.loginfo('checkpoints accepted: %d/%d, mission elapsed %.1f s',
                           passed, len(targets), self.__now() - mission_start)

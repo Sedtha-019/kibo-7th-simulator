@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
 import json
+import math
 import rospy
 import actionlib
 from platform_msgs.msg import UserLogic
@@ -9,6 +10,7 @@ from geometry_msgs.msg import PoseStamped
 from krpc_ib2_msgs.srv import MissionStart, MissionFinished, CheckPoints
 from krpc_ib2_msgs.msg import CheckpointPassedAction, CheckpointPassedGoal
 from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
+from ib2_msgs.msg import Navigation
 
 # Optional IF examples. Uncomment only what your program uses.
 # from std_msgs.msg import Time
@@ -45,6 +47,7 @@ class UserTemplate:
 
         self.__started = False
         self.__action_active = False
+        self.__goal_checkpoint_id = None
         rospy.set_param('/ib2_user/ready', True) # DO NOT REMOVE THIS LINE
 
     def __notify_mission_start(self):
@@ -95,6 +98,8 @@ class UserTemplate:
 
         try:
             payload = json.loads(res.message)
+            goal_id = payload.get('goalpoint_id')
+            self.__goal_checkpoint_id = int(goal_id) if goal_id is not None else None
             checkpoints = payload.get('checkpoints', payload.get('Checkpoints', []))
             checkpoints = [cp for cp in checkpoints if isinstance(cp, dict) and self.__get_checkpoint_id(cp) is not None]
             if not checkpoints:
@@ -126,6 +131,85 @@ class UserTemplate:
             rospy.logwarn('Failed to parse checkpoints payload: %s', e)
 
         return [default_target]
+
+    def __get_current_position(self):
+        """Read the robot's current position once; None if unavailable."""
+        try:
+            nav = rospy.wait_for_message('/sensor_fusion/navigation', Navigation, timeout=5.0)
+            p = nav.pose.pose.position
+            return [float(p.x), float(p.y), float(p.z)]
+        except Exception as e:
+            rospy.logwarn('Could not read current position: %s', e)
+            return None
+
+    @staticmethod
+    def __distance(a, b):
+        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+    def __plan_route(self, targets, start_pos, goal_id):
+        """Shortest order visiting every checkpoint once, ending at the goal.
+
+        Exact Held-Karp dynamic programming (travelling salesman, path version).
+        At most 11 non-goal checkpoints -> 2^11 * 11^2 steps, well under a second.
+        Falls back to the given order if anything is missing.
+        """
+        goal = [t for t in targets if t['checkpoint_id'] == goal_id]
+        others = [t for t in targets if t['checkpoint_id'] != goal_id]
+        if start_pos is None:
+            start_pos = others[0]['position'] if others else [0.0, 0.0, 0.0]
+        n = len(others)
+        if n <= 1:
+            return others + goal
+        if n > 15:
+            rospy.logwarn('Too many checkpoints (%d) for exact planning; using ID order', n)
+            return others + goal
+
+        dist = self.__distance
+        pos = [t['position'] for t in others]
+        end = goal[0]['position'] if goal else None
+
+        INF = float('inf')
+        full = (1 << n) - 1
+        dp = [[INF] * n for _ in range(1 << n)]
+        parent = [[-1] * n for _ in range(1 << n)]
+        for j in range(n):
+            dp[1 << j][j] = dist(start_pos, pos[j])
+
+        for mask in range(1, 1 << n):
+            row = dp[mask]
+            for j in range(n):
+                cost = row[j]
+                if cost == INF or not (mask >> j) & 1:
+                    continue
+                for k in range(n):
+                    if (mask >> k) & 1:
+                        continue
+                    nmask = mask | (1 << k)
+                    value = cost + dist(pos[j], pos[k])
+                    if value < dp[nmask][k]:
+                        dp[nmask][k] = value
+                        parent[nmask][k] = j
+
+        def total(j):
+            return dp[full][j] + (dist(pos[j], end) if end is not None else 0.0)
+
+        last = min(range(n), key=total)
+        order = []
+        mask, j = full, last
+        while j != -1:
+            order.append(others[j])
+            prev = parent[mask][j]
+            mask ^= 1 << j
+            j = prev
+        order.reverse()
+
+        id_order_len = dist(start_pos, pos[0]) + sum(dist(pos[i], pos[i + 1]) for i in range(n - 1))
+        if end is not None:
+            id_order_len += dist(pos[-1], end)
+        rospy.loginfo('route planned: %s | %.2f m (ID order would be %.2f m)',
+                      ' -> '.join(str(t['checkpoint_id']) for t in order + goal),
+                      total(last), id_order_len)
+        return order + goal
 
     def __move_to_checkpoint(self, checkpoint_target):
         position = checkpoint_target['position']
@@ -171,6 +255,11 @@ class UserTemplate:
             # USER EDIT AREA: define route planning and game-specific flow here.
             # ***********************************************
             targets = self.__resolve_checkpoint_targets()
+            try:
+                start_pos = self.__get_current_position()
+                targets = self.__plan_route(targets, start_pos, self.__goal_checkpoint_id)
+            except Exception as e:
+                rospy.logwarn('Route planning failed, using ID order: %s', e)
             for checkpoint_target in targets:
                 if not self.__move_to_checkpoint(checkpoint_target):
                     return

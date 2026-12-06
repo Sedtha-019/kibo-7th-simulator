@@ -434,20 +434,18 @@ class UserTemplate:
         """Fastest order visiting every checkpoint once, ending at the goal.
 
         Exact Held-Karp dynamic programming (travelling salesman, path version).
-        Edge cost = estimated seconds of flight: sec_per_meter * distance + sec_per_deg * rotation.
-        (The fixed per-stop cost is the same for every order, so it is left out.)
-        At most 11 non-goal checkpoints -> 2^11 * 11^2 steps, well under a second.
-        Falls back to the given order if anything is missing.
+        Cost uses the current fly and in-place turn time models. The goal, when
+        present, is kept last. For larger courses use a greedy route followed
+        by improving 2-opt reversals instead of checkpoint-ID order.
         """
         goal = [t for t in targets if t['checkpoint_id'] == goal_id]
         others = [t for t in targets if t['checkpoint_id'] != goal_id]
         if start_pos is None:
             start_pos = others[0]['position'] if others else [0.0, 0.0, 0.0]
         n = len(others)
+        if not targets:
+            return []
         if n <= 1:
-            return others + goal
-        if n > 15:
-            rospy.logwarn('Too many checkpoints (%d) for exact planning; using ID order', n)
             return others + goal
 
         dist = self.__distance
@@ -462,6 +460,47 @@ class UserTemplate:
         cost_matrix = [[leg(pos[j], quat[j], pos[k], quat[k]) for k in range(n)] for j in range(n)]
         start_cost = [leg(start_pos, start_q, pos[j], quat[j]) for j in range(n)]
         end_cost = [leg(pos[j], quat[j], end, end_q) if end is not None else 0.0 for j in range(n)]
+
+        if n > 15:
+            # Greedy nearest-next route, then repeatedly apply best-improvement
+            # 2-opt reversals. This keeps every checkpoint and the fixed goal.
+            remaining = set(range(n))
+            order_indices = []
+            p, q = start_pos, start_q
+            while remaining:
+                j = min(remaining, key=lambda k: leg(p, q, pos[k], quat[k]))
+                order_indices.append(j)
+                remaining.remove(j)
+                p, q = pos[j], quat[j]
+
+            def route_cost(indices):
+                route_cost_value = start_cost[indices[0]]
+                for a, b in zip(indices, indices[1:]):
+                    route_cost_value += cost_matrix[a][b]
+                if end is not None:
+                    route_cost_value += end_cost[indices[-1]]
+                return route_cost_value
+
+            improved = True
+            while improved:
+                improved = False
+                best_cost = route_cost(order_indices)
+                best_order = order_indices
+                for i in range(n - 1):
+                    for k in range(i + 1, n):
+                        candidate = order_indices[:i] + list(reversed(order_indices[i:k + 1])) + order_indices[k + 1:]
+                        candidate_cost = route_cost(candidate)
+                        if candidate_cost + 1e-9 < best_cost:
+                            best_cost, best_order, improved = candidate_cost, candidate, True
+                order_indices = best_order
+            order = [others[j] for j in order_indices]
+            planned_total = route_cost(order_indices)
+            id_indices = list(range(n))
+            id_total = route_cost(id_indices)
+            rospy.loginfo('route planned (heuristic): %s | estimated %.1f s (ID order %.1f s)',
+                          ' -> '.join(str(t['checkpoint_id']) for t in order + goal),
+                          planned_total, id_total)
+            return order + goal
 
         INF = float('inf')
         full = (1 << n) - 1
@@ -510,11 +549,13 @@ class UserTemplate:
 
         planned_m, planned_deg = route_stats(order + goal)
         id_m, id_deg = route_stats(others + goal)
-        rospy.loginfo('route planned: %s | %.2f m, %.0f deg of turning, ~%.0f s flight '
-                      '(ID order: %.2f m, %.0f deg, ~%.0f s)',
+        id_indices = list(range(n))
+        id_total = start_cost[id_indices[0]] + sum(cost_matrix[i][i + 1] for i in range(n - 1)) + end_cost[id_indices[-1]]
+        rospy.loginfo('route planned: %s | %.2f m, %.0f deg of turning, ~%.1f s '
+                      '(ID order: %.2f m, %.0f deg, ~%.1f s)',
                       ' -> '.join(str(t['checkpoint_id']) for t in order + goal),
                       planned_m, planned_deg, total(last),
-                      id_m, id_deg, start_cost[0] + sum(cost_matrix[i][i + 1] for i in range(n - 1)) + end_cost[-1])
+                      id_m, id_deg, id_total)
         return order + goal
 
     def __move_to_checkpoint(self, checkpoint_target):

@@ -1,0 +1,7 @@
+# The simulator runs these files on Linux: keep Unix line endings (LF) on every checkout,
+# even when core.autocrlf=true (Git for Windows default). A CRLF shebang line stops
+# the user program from starting.
+users/**/*.py text eol=lf
+users/**/*.sh text eol=lf
+# Do not modify krpc_api_server (submission rules): keep its files byte-for-byte as stored.
+users/catkin_ws/src/krpc_api_server/** -text

@@ -1,17 +1,5 @@
 #!/usr/bin/python3
 # -*- coding:utf-8 -*-
-"""Regular course (SIM_MODE=regular): position, camera centering and roll are all judged.
-
-Flow: read the checkpoints -> plan, with Held-Karp, the route with the highest expected
-website score (goal last, fastest order) -> fly each leg -> report each checkpoint once the
-pose has stayed safely inside Lv3 -> re-plan after every leg with the measured leg times ->
-finish at the goal before the 5:00 limit.
-
-Hybrid legs: /ctl/command alone flies slowly and only turns after arriving. For long legs
-we pause it (STAND_BY), fly and turn at the same time with our own /ctl/wrench controller,
-and hand the last few centimetres back to /ctl/command for the precise Lv3 finish. Anything
-unexpected during the fast flight falls back to plain /ctl/command for that leg.
-"""
 import collections
 import json
 import math
@@ -25,69 +13,52 @@ from krpc_ib2_msgs.msg import CheckpointPassedAction, CheckpointPassedGoal
 from ib2_msgs.msg import CtlCommandAction, CtlCommandGoal, CtlCommandResult, CtlStatusType
 from ib2_msgs.msg import Navigation, CtlStatus
 
-# ---------------------------------------------------------------------------
-# Settings
-# ---------------------------------------------------------------------------
-LV3_RADIUS = 0.10          # [m]   used when the checkpoint has no score bands
-LV3_ANGLE = 10.0           # [deg] used when the checkpoint has no attitude bands
-SAFE_RATIO = 0.5           # report once every error is below this fraction of its Lv3 limit
-MAX_SPEED = 0.05           # [m/s]   "nearly still" while reporting
-MAX_TURN_RATE = 0.35       # [rad/s]
-STABLE_SAMPLES = 10        # consecutive 0.1 s samples that must be safe (rulebook: hold 1 s)
-SETTLE_SEC = 6.0           # after the controller says "arrived", wait this long for a safe pose
-STALL_SEC = 20.0           # give up on a move that made no progress for this long
+LV3_RADIUS = 0.10
+LV3_ANGLE = 10.0
+SAFE_RATIO = 0.5
+MAX_SPEED = 0.05
+MAX_TURN_RATE = 0.35
+STABLE_SAMPLES = 10
+SETTLE_SEC = 6.0
+STALL_SEC = 20.0
 
-# Navigation health: /ctl/command fails with TERMINATE_INVALID_NAV when navigation stops.
-NAV_STALE_SEC = 1.0        # navigation older than this counts as lost
-NAV_RECOVER_SEC = 12.0     # after a navigation failure, wait this long for it to come back
-MOVE_ATTEMPTS = 3          # tries per checkpoint when navigation recovers in between
+NAV_STALE_SEC = 1.0
+NAV_RECOVER_SEC = 12.0
+MOVE_ATTEMPTS = 3
 
-# Website score (from our web results): (Lv3 points + goal points) x (1 + (300 - t) / 300),
-# and 0 when the mission runs past 5:00.
 TIME_LIMIT_SEC = 300.0
 CHECKPOINT_POINTS = 10.0
 GOAL_POINTS = 30.0
-# Rulebook appendix: Pt_goal is for passing ALL checkpoints and reaching the goal. Not yet
-# confirmed on the website; True makes the planner keep every checkpoint whenever it fits.
 GOAL_NEEDS_ALL_CHECKPOINTS = True
 SAFETY_MARGIN_SEC = 10.0
 
-# ---- fast flight with /ctl/wrench (measured in the local simulator, see probe runs) ----
 WRENCH_ENABLED = True
-WRENCH_MIN_DIST = 0.35     # [m] shorter legs use plain /ctl/command
+WRENCH_MIN_DIST = 0.35
 WRENCH_RATE_HZ = 50.0
-MASS = 3.216               # [kg] sim.yaml robot_mass_property
-INERTIA = 0.014            # [kg m^2] probe: 0.001 Nm -> 0.072 rad/s^2 around z
-FORCE_MAX = 0.09           # [N]  probe: fans saturate at ~0.16 N along x but ~0.09-0.11 N along
-                           #      y/z; saturating also starves the torque, so stay below it
-TORQUE_MAX = 0.0025       # [Nm] probe: saturates at ~0.003 (x), ~0.004 (y), ~0.008 (z)
-BRAKE_ACCEL = 0.018        # [m/s^2] deceleration the speed profile plans with (~65 % of FORCE_MAX / MASS)
-SPEED_MAX = 0.30           # [m/s]
-SPEED_GAIN = 1.5           # [1/s] velocity loop: force = MASS * SPEED_GAIN * (v_wanted - v)
-ATT_KP = 0.6               # [1/s^2] attitude loop: torque = INERTIA * (KP * error - KD * rate)
-ATT_KD = 1.2               # [1/s]
-TURN_RATE_MAX = 0.35       # [rad/s] fastest turn we ask for
-HANDOVER_DIST = 0.12       # [m]   hand over to /ctl/command within this distance ...
-HANDOVER_SPEED = 0.04      # [m/s] ... once this slow ...
-HANDOVER_TURN_DEG = 15.0   # [deg] ... and turned this close (short legs keep turning in place)
-WRENCH_TIMEOUT_FACTOR = 2.5   # give up the fast flight after this x the planned time (+5 s)
-WRENCH_OVERSHOOT = 0.25    # [m] fall back if we end up this much farther than our best distance
-VEL_WINDOW_SEC = 0.2       # velocity from the position change over this window
-HYBRID_FINISH_SEC = 5.0    # pause + hand-over + /ctl/command finish + 1 s hold (measured ~4-6 s)
-# The controller flies to the position first, then turns in place:
-#   leg time = FLY_BASE + FLY_PER_M * meters + TURN_BASE + TURN_PER_DEG * degrees
+MASS = 3.216
+INERTIA = 0.014
+FORCE_MAX = 0.09
+TORQUE_MAX = 0.0025
+BRAKE_ACCEL = 0.018
+SPEED_MAX = 0.30
+SPEED_GAIN = 1.5
+ATT_KP = 0.6
+ATT_KD = 1.2
+TURN_RATE_MAX = 0.35
+HANDOVER_DIST = 0.12
+HANDOVER_SPEED = 0.04
+HANDOVER_TURN_DEG = 15.0
+WRENCH_TIMEOUT_FACTOR = 2.5
+WRENCH_OVERSHOOT = 0.25
+VEL_WINDOW_SEC = 0.2
+HYBRID_FINISH_SEC = 5.0
 FLY_BASE, FLY_PER_M = 9.0, 8.0
 TURN_BASE, TURN_PER_DEG = 5.0, 0.05
-# Every estimate is multiplied by this. It starts padded and is re-fitted from the
-# measured legs during the run (real / predicted), plus a small padding.
 INITIAL_TIME_SCALE = 1.00
 MEASURED_PADDING = 1.05
 TIME_SCALE_RANGE = (0.6, 1.6)
 
 
-# ---------------------------------------------------------------------------
-# Math (same formulas as the judge)
-# ---------------------------------------------------------------------------
 def dist(a, b):
     return math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
 
@@ -103,7 +74,6 @@ def qnorm(q):
 
 
 def rotate(v, q):
-    """Rotate vector v by quaternion q = (x, y, z, w)."""
     qx, qy, qz, qw = qnorm(q)
     t = [2.0 * (qy * v[2] - qz * v[1]),
          2.0 * (qz * v[0] - qx * v[2]),
@@ -114,7 +84,6 @@ def rotate(v, q):
 
 
 def twist_deg(q, axis):
-    """Rotation of q around axis, in degrees."""
     qx, qy, qz, qw = qnorm(q)
     if qw < 0.0:
         qx, qy, qz, qw = -qx, -qy, -qz, -qw
@@ -122,17 +91,15 @@ def twist_deg(q, axis):
 
 
 def rotation_deg(qa, qb):
-    """Angle between two orientations, in degrees."""
     a, b = qnorm(qa), qnorm(qb)
     dot = abs(max(-1.0, min(1.0, sum(a[i] * b[i] for i in range(4)))))
     return math.degrees(2.0 * math.acos(dot))
 
 
 def profile_seconds(distance, accel, top):
-    """Time to cover `distance` from rest to rest, speeding up and braking at `accel`, capped at `top`."""
     if distance <= 0.0:
         return 0.0
-    if distance <= top * top / accel:                 # never reaches top speed
+    if distance <= top * top / accel:
         return 2.0 * math.sqrt(distance / accel)
     return distance / top + top / accel
 
@@ -142,9 +109,6 @@ def uses_wrench(pa, pb):
 
 
 def leg_seconds(pa, qa, pb, qb):
-    """Estimated time of one leg.
-    /ctl/command: fly, then turn in place.
-    Hybrid: fly and turn at the same time (the slower of the two), then the short finish."""
     if uses_wrench(pa, pb):
         fly = profile_seconds(dist(pa, pb), BRAKE_ACCEL, SPEED_MAX)
         turn = profile_seconds(math.radians(rotation_deg(qa, qb)),
@@ -154,7 +118,6 @@ def leg_seconds(pa, qa, pb, qb):
 
 
 def qmul(a, b):
-    """Quaternion product a * b, (x, y, z, w)."""
     ax, ay, az, aw = a
     bx, by, bz, bw = b
     return [aw * bx + ax * bw + ay * bz - az * by,
@@ -168,7 +131,6 @@ def qconj(q):
 
 
 def rotvec(q):
-    """Rotation vector (axis * angle in rad) of quaternion q, shortest way round."""
     qx, qy, qz, qw = qnorm(q)
     if qw < 0.0:
         qx, qy, qz, qw = -qx, -qy, -qz, -qw
@@ -180,9 +142,6 @@ def rotvec(q):
 
 
 def wrench_command(position, orientation, velocity, spin, goal_p, goal_q):
-    """Body-frame (force, torque) for one control step of the fast flight.
-    velocity: world frame [m/s]; spin: body frame [rad/s]; orientation, goal_q: (x, y, z, w)."""
-    # Translation: follow a speed that can still brake in time, aimed at the target.
     to_goal = [goal_p[i] - position[i] for i in range(3)]
     distance = math.sqrt(sum(x * x for x in to_goal))
     wanted = min(SPEED_MAX, math.sqrt(2.0 * BRAKE_ACCEL * max(0.0, distance - 0.5 * HANDOVER_DIST)))
@@ -190,7 +149,6 @@ def wrench_command(position, orientation, velocity, spin, goal_p, goal_q):
     force_world = clip_norm([MASS * SPEED_GAIN * (direction[i] * wanted - velocity[i]) for i in range(3)],
                             FORCE_MAX)
     force_body = rotate(force_world, qconj(orientation))
-    # Rotation: turn toward the target attitude at a limited rate (body frame).
     error = rotvec(qmul(qconj(orientation), goal_q))
     spin_wanted = clip_norm([ATT_KP / ATT_KD * x for x in error], TURN_RATE_MAX)
     torque = clip_norm([INERTIA * ATT_KD * (spin_wanted[i] - spin[i]) for i in range(3)], TORQUE_MAX)
@@ -203,20 +161,15 @@ def clip_norm(v, limit):
 
 
 def expected_score(count, all_done, finish_time):
-    """Website score for `count` checkpoints at Lv3 plus the goal, finishing at `finish_time`."""
     if finish_time > TIME_LIMIT_SEC:
         return 0.0
-    points = CHECKPOINT_POINTS * (count + 1)          # the goal checkpoint scores too
+    points = CHECKPOINT_POINTS * (count + 1)
     if all_done or not GOAL_NEEDS_ALL_CHECKPOINTS:
         points += GOAL_POINTS
     return points * (1.0 + (TIME_LIMIT_SEC - finish_time) / TIME_LIMIT_SEC)
 
 
 def plan_route(cps, goal, start_pos, start_q, budget, scale, elapsed=0.0, skipped=0):
-    """Held-Karp over subsets: the route with the highest expected website score that fits in
-    `budget` seconds, visiting the chosen checkpoints in the fastest order and ending at the goal.
-    `skipped` counts checkpoints already given up earlier (then the goal bonus is gone anyway).
-    Returns (route, estimated seconds); the route ends with the goal."""
     tail = [goal] if goal is not None else []
     start = {'position': start_pos, 'quaternion': start_q}
     total_cps = len(cps)
@@ -243,11 +196,10 @@ def plan_route(cps, goal, start_pos, start_q, budget, scale, elapsed=0.0, skippe
     last = [cost(cps[j], goal) if goal is not None else 0.0 for j in range(n)]
 
     inf = float('inf')
-    best = [[inf] * n for _ in range(1 << n)]      # best[mask][j]: visited mask, now at j
+    best = [[inf] * n for _ in range(1 << n)]
     came = [[-1] * n for _ in range(1 << n)]
     for j in range(n):
         best[1 << j][j] = first[j]
-    # Best plan so far, ranked by (expected score, -time).
     choice, choice_key = None, (value_of(0, goal_only), -goal_only)
     for mask in range(1, 1 << n):
         count = bin(mask).count('1')
@@ -255,7 +207,7 @@ def plan_route(cps, goal, start_pos, start_q, budget, scale, elapsed=0.0, skippe
         for j in range(n):
             value = row[j]
             if value == inf or value + last[j] > budget:
-                continue       # already over budget: extending it only costs more
+                continue
             key = (value_of(count, value + last[j]), -(value + last[j]))
             if key > choice_key:
                 choice, choice_key = (mask, j), key
@@ -268,7 +220,7 @@ def plan_route(cps, goal, start_pos, start_q, budget, scale, elapsed=0.0, skippe
                     came[mask | 1 << k][k] = j
 
     if choice is None:
-        return finish([], goal_only)    # nothing fits: go straight to the goal
+        return finish([], goal_only)
     (mask, j), order = choice, []
     while j != -1:
         order.append(cps[j])
@@ -277,45 +229,37 @@ def plan_route(cps, goal, start_pos, start_q, budget, scale, elapsed=0.0, skippe
     return finish(order, -choice_key[1])
 
 
-
 class UserTemplate:
-
     def __init__(self):
         rospy.init_node('krpc_user')
 
-        # Action client
         self.__command = actionlib.SimpleActionClient('/ctl/command', CtlCommandAction)
         self.__checkpoint_client = actionlib.SimpleActionClient('/event/checkpoint_passed', CheckpointPassedAction)
 
-        # Service client
         self.__mission_start = rospy.ServiceProxy('/event/mission_start', MissionStart)
         self.__mission_finished = rospy.ServiceProxy('/event/mission_finished', MissionFinished)
         self.__checkpoints = rospy.ServiceProxy('/mission/get_checkpoints', CheckPoints)
 
-        # Subscriber
-        self.__subscriber_start = rospy.Subscriber('/ib2_user/start', UserLogic, self.__callback_start)  # DO NOT REMOVE THIS LINE
+        self.__subscriber_start = rospy.Subscriber('/ib2_user/start', UserLogic, self.__callback_start)
         self.__nav = None
         self.__nav_time = 0.0
-        self.__history = collections.deque(maxlen=200)     # (time, position, orientation)
+        self.__history = collections.deque(maxlen=200)
         self.__subscriber_nav = rospy.Subscriber('/sensor_fusion/navigation', Navigation, self.__callback_nav)
 
-        # Publisher: our own force/torque while the built-in controller is paused
         self.__wrench_pub = rospy.Publisher('/ctl/wrench', WrenchStamped, queue_size=1)
         self.__wrench_failures = 0
         self.__ctl_state = -1
         self.__subscriber_ctl = rospy.Subscriber('/ctl/status', CtlStatus, self.__callback_ctl)
 
-        # Service server
-        self.__stop_processing_server = rospy.Service('/ib2_user/stop', StopProcessingUserNode, self.__stop_processing) # DO NOT REMOVE THIS LINE
+        self.__stop_processing_server = rospy.Service('/ib2_user/stop', StopProcessingUserNode, self.__stop_processing)
 
         self.__started = False
         self.__action_active = False
         self.__nav_lost = False
         self.__nav_failed = False
         self.__use_sim_time = bool(rospy.get_param('/use_sim_time', False))
-        rospy.set_param('/ib2_user/ready', True) # DO NOT REMOVE THIS LINE
+        rospy.set_param('/ib2_user/ready', True)
 
-    # ---- services ---------------------------------------------------------------------
     def __notify_mission_start(self):
         rospy.wait_for_service('/event/mission_start')
         res = self.__mission_start()
@@ -344,7 +288,6 @@ class UserTemplate:
         self.__checkpoint_client.cancel_goal()
         return False
 
-    # ---- checkpoints ------------------------------------------------------------------
     @staticmethod
     def __smallest(bands, key, default):
         values = []
@@ -356,7 +299,6 @@ class UserTemplate:
         return min(values) if values else default
 
     def __read_checkpoints(self):
-        """Returns (targets, goal_id). Each target is a dict with id, position, quaternion and Lv3 limits."""
         rospy.wait_for_service('/mission/get_checkpoints')
         res = self.__checkpoints()
         rospy.loginfo('get_checkpoints result: success=%s message=%s', res.success, res.message)
@@ -377,7 +319,6 @@ class UserTemplate:
             })
         return targets, (int(goal_id) if goal_id is not None else None)
 
-    # ---- robot state ------------------------------------------------------------------
     def __callback_nav(self, data):
         self.__nav = data
         self.__nav_time = rospy.get_time()
@@ -385,8 +326,6 @@ class UserTemplate:
         self.__history.append((self.__nav_time, (p.x, p.y, p.z), (q.x, q.y, q.z, q.w)))
 
     def __rates(self):
-        """(velocity in the world frame, angular velocity in the body frame) from the pose change
-        over the last VEL_WINDOW_SEC, or None. Independent of the frame the twist is published in."""
         history = list(self.__history)
         if len(history) < 2:
             return None
@@ -408,7 +347,6 @@ class UserTemplate:
         return self.__nav is not None and rospy.get_time() - self.__nav_time < NAV_STALE_SEC
 
     def __wait_for_nav(self, seconds):
-        """Wait up to `seconds` for navigation to publish again. Returns True if it did."""
         deadline = self.__now() + seconds
         while not rospy.is_shutdown() and self.__now() < deadline:
             if self.__nav_alive():
@@ -417,7 +355,6 @@ class UserTemplate:
         return self.__nav_alive()
 
     def __pose(self):
-        """(position, orientation, speed, turn rate) or None while navigation is unavailable."""
         nav = self.__nav
         if nav is None or not self.__nav_alive():
             return None
@@ -426,11 +363,9 @@ class UserTemplate:
                 math.sqrt(v.x ** 2 + v.y ** 2 + v.z ** 2), math.sqrt(w.x ** 2 + w.y ** 2 + w.z ** 2))
 
     def __now(self):
-        """Simulation seconds (the judge measures mission time on the simulation clock)."""
         return rospy.get_time()
 
     def __errors(self, target):
-        """(distance, centering, roll) exactly as the judge measures them, or None."""
         pose = self.__pose()
         if pose is None:
             return None
@@ -460,7 +395,6 @@ class UserTemplate:
             rospy.loginfo('%s checkpoint_id=%d: distance=%.3f m centering=%.1f deg roll=%.1f deg',
                           label, target['id'], errors[0], errors[1], errors[2])
 
-    # ---- fast flight with /ctl/wrench ------------------------------------------------
     def __publish_wrench(self, force, torque):
         msg = WrenchStamped()
         msg.header.stamp = rospy.Time.now()
@@ -470,7 +404,6 @@ class UserTemplate:
         self.__wrench_pub.publish(msg)
 
     def __stop_wrench(self):
-        # The simulator keeps applying the last wrench it got, so always end with zeros.
         for _ in range(3):
             self.__publish_wrench((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
             rospy.sleep(0.02)
@@ -479,15 +412,10 @@ class UserTemplate:
         self.__ctl_state = data.type.type
 
     def __pause_controller(self):
-        """STAND_BY: the built-in controller stops publishing its own /ctl/wrench.
-        Sent straight over any running move (no cancel first: that left it stuck), and
-        confirmed by /ctl/status rather than only by the action result."""
         pose = PoseStamped()
         pose.header.frame_id = 'iss_body'
         pose.pose.orientation.w = 1.0
         goal = CtlCommandGoal(target=pose, type=CtlStatusType(type=CtlStatusType.STAND_BY))
-        # Over a running move the first STAND_BY only makes it brake (state STOP_MOVING); a
-        # second one, sent once it is braking or holding, pauses it. Resend every 0.3 s.
         deadline, sent, sends = self.__now() + 4.0, -1.0, 0
         while not rospy.is_shutdown() and self.__now() < deadline:
             if self.__ctl_state == CtlStatusType.STAND_BY and sends > 0:
@@ -500,8 +428,6 @@ class UserTemplate:
         return False
 
     def __fly_fast(self, target):
-        """Fly and turn at the same time with our own wrench until close to the checkpoint.
-        Returns True when the robot is slow and within HANDOVER_DIST; False to fall back."""
         goal_p, goal_q = target['position'], qnorm(target['quaternion'])
         pose = self.__pose()
         if pose is None or not self.__pause_controller():
@@ -552,14 +478,11 @@ class UserTemplate:
             rospy.loginfo('fast flight to checkpoint_id=%d ended: %s after %.1f s, %.3f m and %.0f deg left',
                           target['id'], reason, self.__now() - start, left, turn_left)
 
-    # ---- moving -----------------------------------------------------------------------
     def __cancel_move(self):
         self.__command.cancel_goal()
         self.__command.wait_for_result(rospy.Duration(1.0))
 
     def __move_to(self, target):
-        """Fly to the checkpoint. Returns True when the pose is ready to report.
-        Sets self.__nav_failed when the move ended because navigation stopped."""
         self.__nav_failed = False
         position, q = target['position'], target['quaternion']
         rospy.loginfo('moving to checkpoint_id=%d: x=%.3f y=%.3f z=%.3f', target['id'], *position)
@@ -584,13 +507,11 @@ class UserTemplate:
                     return self.__within(target, 1.0)
 
                 if not self.__nav_alive():
-                    # The controller needs ~10 s to notice; stop now and let __visit decide.
                     rospy.logwarn('navigation stopped while moving to checkpoint_id=%d', target['id'])
                     self.__cancel_move()
                     self.__nav_failed = True
                     return False
 
-                # Fast stop: report as soon as the pose is safely inside Lv3 and nearly still.
                 stable = stable + 1 if self.__safe_and_still(target, SAFE_RATIO) else 0
                 if stable >= STABLE_SAMPLES:
                     self.__log_pose('fast accept', target)
@@ -609,7 +530,6 @@ class UserTemplate:
             self.__action_active = False
 
     def __settle(self, target):
-        """The controller arrived: wait briefly for a safe pose, then report whatever we have."""
         deadline, stable = self.__now() + SETTLE_SEC, 0
         while not rospy.is_shutdown() and self.__now() < deadline:
             stable = stable + 1 if self.__safe_and_still(target, 0.8) else 0
@@ -617,10 +537,9 @@ class UserTemplate:
                 break
             rospy.sleep(0.1)
         self.__log_pose('arrived', target)
-        return True     # a lower level still scores more than skipping
+        return True
 
     def __visit(self, target):
-        """Move to a checkpoint and report it. Returns True if the judge accepted it."""
         global WRENCH_ENABLED
         pose = self.__pose()
         if pose is not None and uses_wrench(pose[0], target['position']):
@@ -643,15 +562,13 @@ class UserTemplate:
                 self.__nav_lost = True
                 return False
             rospy.loginfo('navigation is back, retrying checkpoint_id=%d', target['id'])
-            rospy.sleep(1.0)     # let the controller see fresh navigation before the new goal
+            rospy.sleep(1.0)
         else:
             return False
         self.__log_pose('report', target)
         accepted = self.__notify_checkpoint_passed(target['id'])
-        # No cancel here: the controller keeps holding the pose until the next leg replaces the goal.
         return accepted
 
-    # ---- mission ----------------------------------------------------------------------
     def __run_user_flow(self, msg):
         try:
             if not self.__notify_mission_start():
@@ -675,9 +592,9 @@ class UserTemplate:
                                       elapsed=self.__now() - started, skipped=skipped)
                 if not route:
                     break
-                target = route[0]       # re-planned after every leg
+                target = route[0]
                 if target is goal:
-                    remaining = []      # nothing else fits (or nothing is left)
+                    remaining = []
                 else:
                     remaining = [t for t in remaining if t is not target]
 
@@ -696,7 +613,6 @@ class UserTemplate:
                 else:
                     here, here_q = target['position'], target['quaternion']
                 if accepted and predicted > 0:
-                    # Learn how fast the legs really are in this run.
                     ratios.append(actual / predicted)
                     scale = max(TIME_SCALE_RANGE[0], min(TIME_SCALE_RANGE[1],
                                                          sum(ratios) / len(ratios) * MEASURED_PADDING))
@@ -716,7 +632,7 @@ class UserTemplate:
                 self.__stop_wrench()
             except Exception:
                 pass
-            try:    # still finish so the passed checkpoints count
+            try:
                 if not rospy.is_shutdown():
                     self.__notify_mission_finished()
             except Exception as finish_exc:
